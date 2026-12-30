@@ -3,7 +3,7 @@ name: Deploy infra in main region
 on:
   push:
     branches:
-      - main
+      - master
     paths:
       - main_setup/**
       - .github/workflows/deploy-main-region.yml

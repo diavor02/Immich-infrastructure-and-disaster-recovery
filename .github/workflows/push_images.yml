@@ -3,7 +3,7 @@ name: Build and push Nginx image
 on:
   push:
     branches:
-      - main
+      - master
     paths:
       - nginx/**
       - .github/workflows/push_images.yml
