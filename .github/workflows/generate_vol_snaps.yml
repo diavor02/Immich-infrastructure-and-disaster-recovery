@@ -1,0 +1,108 @@
+name: Generate and copy daily EBS snapshots
+
+on:
+  # Comment it out so as not to incur extra costs
+  # schedule:
+  #   - cron: "0 9 * * *"
+  workflow_dispatch:
+    inputs:
+      backup_and_restore:
+        description: Skip preparing recovery infrastructure for a backup-and-restore run
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: immich-ebs-daily-snapshots
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ca-central-1
+  DR_REGION: eu-central-1
+
+jobs:
+  snapshot-and-copy:
+    name: Snapshot Immich volumes and copy to DR
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Create daily snapshots and cross-region copies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          volume_ids="$(aws ec2 describe-volumes \
+            --region "$AWS_REGION" \
+            --filters "Name=tag:DlmSnapshot,Values=true" \
+            --query 'Volumes[].VolumeId' \
+            --output text)"
+
+          if [[ -z "$volume_ids" || "$volume_ids" == "None" ]]; then
+            echo "No EBS volumes tagged DlmSnapshot=true found in $AWS_REGION" >&2
+            exit 1
+          fi
+
+          volume_count="$(printf '%s\n' "$volume_ids" | tr '\t' '\n' | sort -u | wc -l | tr -d '[:space:]')"
+          if [[ "$volume_count" -ne 3 ]]; then
+            echo "Expected exactly 3 different EBS volumes tagged DlmSnapshot=true in $AWS_REGION, found $volume_count" >&2
+            exit 1
+          fi
+
+          timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          for volume_id in $volume_ids; do
+            volume_name="$(aws ec2 describe-volumes --region "$AWS_REGION" --volume-ids "$volume_id" --query "Volumes[0].Tags[?Key=='Name'].Value | [0]" --output text)"
+            if [[ -z "$volume_name" || "$volume_name" == "None" ]]; then
+              echo "Volume $volume_id does not have a Name tag" >&2
+              exit 1
+            fi
+
+            echo "Creating snapshot for $volume_id ($volume_name) in $AWS_REGION"
+            description="Immich daily backup of $volume_name ($volume_id) at $timestamp"
+            tag_specifications="$(jq -cn \
+              --arg volume_id "$volume_id" \
+              --arg volume_name "$volume_name" \
+              '[{"ResourceType":"snapshot","Tags":[{"Key":"BackupJob","Value":"immich-ebs-daily"},{"Key":"SourceVolumeId","Value":$volume_id},{"Key":"SourceVolumeName","Value":$volume_name},{"Key":"Name","Value":$volume_name}]}]')"
+
+            source_snapshot_id="$(aws ec2 create-snapshot \
+              --region "$AWS_REGION" \
+              --volume-id "$volume_id" \
+              --description "$description" \
+              --tag-specifications "$tag_specifications" \
+              --query 'SnapshotId' \
+              --output text)"
+            echo "Created source snapshot $source_snapshot_id; waiting for completion"
+            aws ec2 wait snapshot-completed \
+              --region "$AWS_REGION" \
+              --snapshot-ids "$source_snapshot_id"
+
+            echo "Copying $source_snapshot_id to $DR_REGION"
+            copied_snapshot_id="$(aws ec2 copy-snapshot \
+              --region "$DR_REGION" \
+              --source-region "$AWS_REGION" \
+              --source-snapshot-id "$source_snapshot_id" \
+              --description "$description" \
+              --encrypted \
+              --tag-specifications "$tag_specifications" \
+              --query 'SnapshotId' \
+              --output text)"
+            aws ec2 wait snapshot-completed \
+              --region "$DR_REGION" \
+              --snapshot-ids "$copied_snapshot_id"
+            echo "Completed snapshot $source_snapshot_id in $AWS_REGION and copy $copied_snapshot_id in $DR_REGION"
+          done
+
+  prepare-recovery-infrastructure:
+    name: Prepare recovery infrastructure
+    needs: snapshot-and-copy
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.backup_and_restore == false }}
+    uses: ./.github/workflows/prepare-recovery-infrastructure.yml
+    secrets: inherit

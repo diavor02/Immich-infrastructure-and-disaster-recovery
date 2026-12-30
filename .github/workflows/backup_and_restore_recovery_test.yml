@@ -1,0 +1,150 @@
+name: Backup And Restore Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy_main_region:
+    name: Deploy main-region infrastructure
+    uses: ./.github/workflows/deploy-main-region.yml
+    secrets: inherit
+
+  setup:
+    name: Deploy recovery_setup Terraform configuration
+    needs: deploy_main_region
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: recovery_setup
+    env:
+      AWS_REGION: eu-central-1
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_upload_location: ${{ secrets.UPLOAD_LOCATION }}
+      TF_VAR_db_data_location: ${{ secrets.DB_DATA_LOCATION }}
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+      TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+      TF_VAR_db_database_name: ${{ secrets.DB_DATABASE_NAME }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.1
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Initialize Terraform
+        run: >-
+          terraform init -input=false
+          -backend-config="bucket=tf-bucket-immich-b-and-r-833547518848-eu-central-1-an"
+          -backend-config="key=envs/dev/terraform.tfstate"
+          -backend-config="region=${{ env.AWS_REGION }}"
+          -backend-config="use_lockfile=true"
+          -backend-config="encrypt=true"
+
+      - name: Validate configuration
+        run: terraform validate
+
+      - name: Apply recovery_setup configuration
+        run: terraform apply -input=false -auto-approve
+
+  backup_and_restore:
+    name: Prepare backup-and-restore infrastructure
+    needs: setup
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: recovery_setup
+    env:
+      AWS_REGION: eu-central-1
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_upload_location: ${{ secrets.UPLOAD_LOCATION }}
+      TF_VAR_db_data_location: ${{ secrets.DB_DATA_LOCATION }}
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+      TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+      TF_VAR_db_database_name: ${{ secrets.DB_DATABASE_NAME }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Record job start time
+        id: job-start
+        shell: bash
+        run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Copy backup-and-restore Terraform configuration
+        shell: bash
+        run: cp ../.github/workflows/recovery_resources/*.tf .
+
+      - name: Create TLS certificate files
+        env:
+          FULLCHAIN: ${{ secrets.FULLCHAIN }}
+          PRIVKEY: ${{ secrets.PRIVKEY }}
+        run: |
+          printf '%s' "$FULLCHAIN" > fullchain.pem
+          printf '%s' "$PRIVKEY" > privkey.pem
+          chmod 600 fullchain.pem privkey.pem
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.1
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Initialize Terraform
+        run: >-
+          terraform init -input=false
+          -backend-config="bucket=tf-bucket-immich-b-and-r-833547518848-eu-central-1-an"
+          -backend-config="key=envs/dev/terraform.tfstate"
+          -backend-config="region=${{ env.AWS_REGION }}"
+          -backend-config="use_lockfile=true"
+          -backend-config="encrypt=true"
+
+      - name: Validate configuration
+        run: terraform validate
+
+      - name: Apply backup-and-restore configuration
+        run: terraform apply -input=false -auto-approve
+
+      - name: Read recovery Elastic IP
+        id: recovery-instance
+        shell: bash
+        run: |
+          set -euo pipefail
+          elastic_ip=$(terraform output -raw immich_vm_public_ip)
+          if [[ -z "$elastic_ip" || "$elastic_ip" == "None" ]]; then
+            echo "Terraform output immich_vm_public_ip is empty." >&2
+            exit 1
+          fi
+          echo "elastic_ip=$elastic_ip" >> "$GITHUB_OUTPUT"
+
+      - name: Update Route 53 record with Elastic IP
+        uses: ./.github/actions/update-route53-record
+        with:
+          elastic_ip: ${{ steps.recovery-instance.outputs.elastic_ip }}
+          record_name: immich-dev.xyz
+          record_ttl: "300"
+
+      - name: Report job duration
+        if: ${{ always() }}
+        uses: ./.github/actions/report-duration
+        with:
+          started_at: ${{ steps.job-start.outputs.started_at }}
+          job_name: Deployment job

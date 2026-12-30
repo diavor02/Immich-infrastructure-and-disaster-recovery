@@ -1,0 +1,8 @@
+node_modules
+venv
+.terraform
+.terraform.lock.hcl
+.env
+main_setup/certs/
+revocery_setup/certs/
+script.sh

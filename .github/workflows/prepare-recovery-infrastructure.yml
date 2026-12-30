@@ -1,0 +1,111 @@
+name: Prepare recovery infrastructure
+
+on:
+  workflow_call:
+    inputs:
+      stop_instance:
+        description: Stop the instance after Terraform applies the recovery configuration
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      instance_id:
+        description: ID of the prepared Immich instance
+        value: ${{ jobs.prepare.outputs.instance_id }}
+      elastic_ip:
+        description: Elastic IP address of the prepared Immich instance
+        value: ${{ jobs.prepare.outputs.elastic_ip }}
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  prepare:
+    name: Prepare recovery infrastructure
+    runs-on: ubuntu-latest
+    outputs:
+      instance_id: ${{ steps.instance-id.outputs.instance_id }}
+      elastic_ip: ${{ steps.instance-id.outputs.elastic_ip }}
+    defaults:
+      run:
+        working-directory: recovery_setup
+    env:
+      AWS_REGION: eu-central-1
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_upload_location: ${{ secrets.UPLOAD_LOCATION }}
+      TF_VAR_db_data_location: ${{ secrets.DB_DATA_LOCATION }}
+      TF_VAR_db_password: ${{ secrets.DB_PASSWORD }}
+      TF_VAR_db_username: ${{ secrets.DB_USERNAME }}
+      TF_VAR_db_database_name: ${{ secrets.DB_DATABASE_NAME }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Copy Terraform configuration
+        shell: bash
+        run: cp ../.github/workflows/recovery_resources/*.tf .
+
+      - name: Create TLS certificate files
+        env:
+          FULLCHAIN: ${{ secrets.FULLCHAIN }}
+          PRIVKEY: ${{ secrets.PRIVKEY }}
+        run: |
+          printf '%s' "$FULLCHAIN" > fullchain.pem
+          printf '%s' "$PRIVKEY" > privkey.pem
+          chmod 600 fullchain.pem privkey.pem
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.11.1
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Initialize Terraform
+        run: >-
+          terraform init -input=false
+          -backend-config="bucket=tf-bucket-immich-b-and-r-833547518848-eu-central-1-an"
+          -backend-config="key=envs/dev/terraform.tfstate"
+          -backend-config="region=${{ env.AWS_REGION }}"
+          -backend-config="use_lockfile=true"
+          -backend-config="encrypt=true"
+
+      - name: Validate configuration
+        run: terraform validate
+
+      - name: Apply recovery configuration
+        run: terraform apply -input=false -auto-approve
+
+      - name: Get instance ID from Terraform output
+        id: instance-id
+        shell: bash
+        run: |
+          set -euo pipefail
+          instance_id=$(terraform output -raw immich_vm_id)
+          if [[ -z "$instance_id" || "$instance_id" == "None" ]]; then
+            echo "Terraform output immich_vm_id is empty." >&2
+            exit 1
+          fi
+          elastic_ip=$(terraform output -raw immich_vm_public_ip)
+          if [[ -z "$elastic_ip" || "$elastic_ip" == "None" ]]; then
+            echo "Terraform output immich_vm_public_ip is empty." >&2
+            exit 1
+          fi
+          echo "instance_id=$instance_id" >> "$GITHUB_OUTPUT"
+          echo "elastic_ip=$elastic_ip" >> "$GITHUB_OUTPUT"
+
+      - name: Stop the deployed VM
+        if: ${{ inputs.stop_instance }}
+        shell: bash
+        env:
+          INSTANCE_ID: ${{ steps.instance-id.outputs.instance_id }}
+        run: |
+          set -euo pipefail
+          aws ec2 stop-instances --instance-ids "$INSTANCE_ID" --region "$AWS_REGION"
+          aws ec2 wait instance-stopped --instance-ids "$INSTANCE_ID" --region "$AWS_REGION"

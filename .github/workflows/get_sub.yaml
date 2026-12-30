@@ -1,0 +1,47 @@
+name: Print GitHub OIDC subject
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  print-oidc-sub:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Print token.actions.githubusercontent.com:sub
+        shell: bash
+        run: |
+          node <<'NODE'
+          const requestUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+          const requestToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+
+          if (!requestUrl || !requestToken) {
+            throw new Error('GitHub Actions OIDC request credentials are unavailable.');
+          }
+
+          (async () => {
+            const response = await fetch(requestUrl, {
+              headers: { Authorization: `Bearer ${requestToken}` },
+            });
+            if (!response.ok) {
+              throw new Error(`OIDC token request failed: ${response.status} ${response.statusText}`);
+            }
+
+            const { value: jwt } = await response.json();
+            const payload = JSON.parse(
+              Buffer.from(jwt.split('.')[1], 'base64url').toString('utf8'),
+            );
+
+            if (typeof payload.sub !== 'string') {
+              throw new Error('The OIDC token does not contain a sub claim.');
+            }
+
+          console.log(payload.sub);
+          })().catch((error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          NODE

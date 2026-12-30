@@ -1,0 +1,61 @@
+name: Active Active Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy_main_region:
+    name: Deploy main-region infrastructure
+    uses: ./.github/workflows/deploy-main-region.yml
+    secrets: inherit
+
+  active_active:
+    name: Prepare active-active infrastructure
+    needs: deploy_main_region
+    uses: ./.github/workflows/prepare-recovery-infrastructure.yml
+    secrets: inherit
+    with:
+      stop_instance: false
+
+  recovery:
+    name: Update Route 53 to the Immich instance
+    needs: active_active
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-central-1
+      ELASTIC_IP: ${{ needs.active_active.outputs.elastic_ip }}
+      RECORD_NAME: immich-dev.xyz
+      RECORD_TTL: 300
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        
+      - name: Record recovery start time
+        id: recovery-start
+        shell: bash
+        run: echo "started_at=$(date +%s)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update Route 53 record with instance IP
+        uses: ./.github/actions/update-route53-record
+        with:
+          elastic_ip: ${{ env.ELASTIC_IP }}
+          record_name: ${{ env.RECORD_NAME }}
+          record_ttl: ${{ env.RECORD_TTL }}
+
+      - name: Report recovery duration
+        if: ${{ always() }}
+        uses: ./.github/actions/report-duration
+        with:
+          started_at: ${{ steps.recovery-start.outputs.started_at }}
+          job_name: Recovery job

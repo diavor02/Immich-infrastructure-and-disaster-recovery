@@ -1,0 +1,53 @@
+name: Update Route 53 record
+description: Update a public Route 53 A record to an Elastic IP address
+inputs:
+  elastic_ip:
+    description: Elastic IP address to use for the Route 53 A record
+    required: true
+  record_name:
+    description: DNS name for the Route 53 A record
+    required: true
+  record_ttl:
+    description: TTL in seconds for the Route 53 record
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Update DNS record
+      shell: bash
+      env:
+        ELASTIC_IP: ${{ inputs.elastic_ip }}
+        RECORD_NAME: ${{ inputs.record_name }}
+        RECORD_TTL: ${{ inputs.record_ttl }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$ELASTIC_IP" || "$ELASTIC_IP" == "None" ]]; then
+          echo "An Elastic IP address was not provided." >&2
+          exit 1
+        fi
+
+        hosted_zone_id=$(aws route53 list-hosted-zones-by-name \
+          --dns-name "$RECORD_NAME" \
+          --query "HostedZones[?Name == '${RECORD_NAME}.' && Config.PrivateZone == \`false\`].Id | [0]" \
+          --output text)
+        hosted_zone_id=${hosted_zone_id##*/}
+        if [[ -z "$hosted_zone_id" || "$hosted_zone_id" == "None" ]]; then
+          echo "Public hosted zone $RECORD_NAME was not found." >&2
+          exit 1
+        fi
+
+        change_batch=$(mktemp)
+        trap 'rm -f "$change_batch"' EXIT
+        jq -n \
+          --arg name "$RECORD_NAME" \
+          --arg value "$ELASTIC_IP" \
+          --argjson ttl "$RECORD_TTL" \
+          '{Changes: [{Action: "UPSERT", ResourceRecordSet: {Name: $name, Type: "A", TTL: $ttl, ResourceRecords: [{Value: $value}]}}]}' \
+          > "$change_batch"
+
+        aws route53 change-resource-record-sets \
+          --hosted-zone-id "$hosted_zone_id" \
+          --change-batch "file://$change_batch"
+
+        echo "Updated $RECORD_NAME to $ELASTIC_IP."

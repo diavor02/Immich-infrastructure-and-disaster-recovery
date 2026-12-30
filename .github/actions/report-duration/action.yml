@@ -1,0 +1,30 @@
+name: Report job duration
+description: Report elapsed job time in the workflow log and step summary
+inputs:
+  started_at:
+    description: Unix timestamp recorded when the job started
+    required: true
+  job_name:
+    description: Name used in the duration report
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Calculate and report duration
+      shell: bash
+      env:
+        STARTED_AT: ${{ inputs.started_at }}
+        JOB_NAME: ${{ inputs.job_name }}
+      run: |
+        if [[ -z "$STARTED_AT" ]]; then
+          echo "$JOB_NAME duration could not be measured because the start time was not recorded."
+          exit 0
+        fi
+
+        elapsed=$(( $(date +%s) - STARTED_AT ))
+        minutes=$((elapsed / 60))
+        seconds=$((elapsed % 60))
+        duration=$(printf '%02d:%02d' "$minutes" "$seconds")
+
+        echo "$JOB_NAME took $duration (MM:SS)."
+        echo "$JOB_NAME duration: **$duration (MM:SS)**." >> "$GITHUB_STEP_SUMMARY"

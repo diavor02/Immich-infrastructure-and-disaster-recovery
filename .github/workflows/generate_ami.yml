@@ -1,0 +1,56 @@
+name: Generate AMI
+
+on:
+  workflow_dispatch:
+    inputs:
+      ami_name:
+        description: Name to assign to the generated AMI
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  generate-ami:
+    name: Generate AMI with Packer
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: generate_ami
+    env:
+      AWS_REGION: ca-central-1
+      PKR_VAR_ami_name: ${{ inputs.ami_name }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Packer
+        uses: hashicorp/setup-packer@main
+        with:
+          version: 1.11.2
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Initialize Packer plugins
+        run: packer init .
+
+      - name: Validate Packer template
+        run: packer validate .
+
+      - name: Build AMI
+        run: packer build -color=false .
+
+      - name: Show generated AMI IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -r '.builds[-1].artifact_id' manifest.json | tr ',' '\n' | while IFS=: read -r region ami_id; do
+            printf '%s: %s\n' "$region" "$ami_id"
+          done

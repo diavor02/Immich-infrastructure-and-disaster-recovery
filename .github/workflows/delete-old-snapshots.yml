@@ -1,0 +1,67 @@
+name: Delete old EBS snapshots in eu-central-1
+
+on:
+#   schedule:
+#     - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  delete-old-snapshots:
+    name: Delete snapshots older than 24 hours
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-central-1
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::833547518848:role/github-actions-deploy2
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Delete old self-owned snapshots
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cutoff_epoch=$(date -u -d '24 hours ago' +%s)
+          old_snapshots=$(aws ec2 describe-snapshots \
+            --owner-ids self \
+            --region "$AWS_REGION" \
+            --output json | python3 -c '
+          import datetime
+          import json
+          import sys
+
+          cutoff = int(sys.argv[1])
+          snapshots = json.load(sys.stdin).get("Snapshots", [])
+          for snapshot in snapshots:
+              started = datetime.datetime.fromisoformat(snapshot["StartTime"].replace("Z", "+00:00"))
+              if started.timestamp() < cutoff:
+                  print(snapshot["SnapshotId"])
+          ' "$cutoff_epoch")
+
+          if [[ -z "$old_snapshots" ]]; then
+            echo "No self-owned snapshots older than 24 hours were found in $AWS_REGION."
+            exit 0
+          fi
+
+          while IFS= read -r snapshot_id; do
+            [[ -z "$snapshot_id" ]] && continue
+            echo "Deleting snapshot $snapshot_id (older than 24 hours)."
+            if error=$(aws ec2 delete-snapshot \
+              --snapshot-id "$snapshot_id" \
+              --region "$AWS_REGION" 2>&1); then
+              echo "Deleted snapshot $snapshot_id."
+            elif grep -q 'InvalidSnapshot.InUse' <<< "$error"; then
+              echo "::warning::Skipping snapshot $snapshot_id because AWS reports it is referenced by an AMI: $error"
+            else
+              echo "$error" >&2
+              exit 1
+            fi
+          done <<< "$old_snapshots"
+          
