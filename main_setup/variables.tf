@@ -16,16 +16,6 @@ variable "project_name" {
   default     = "immich"
 }
 
-variable "ami_id" {
-  description = "ID of the Immich AMI to use for the EC2 instance"
-  type        = string
-
-  validation {
-    condition     = can(regex("^ami-[0-9a-f]+$", var.ami_id))
-    error_message = "The AMI ID must be a valid AWS AMI ID."
-  }
-}
-
 variable "upload_location" {
   description = "Mount path for uploaded files"
   type        = string
